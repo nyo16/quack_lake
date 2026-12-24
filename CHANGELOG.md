@@ -5,23 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-24
 
-### Changed
+### Breaking Changes
 
-- **duckdbex 0.4.1 / DuckDB 1.5.3**: Bumped `duckdbex` from `~> 0.3.9` to `~> 0.4.1`. The removed `%Duckdbex.Config{}` API was not used by this library, so no public API changes
-- **BREAKING — raw SQL reads return NIF-native tuples for ambiguous types**: The DBConnection protocols no longer guess types from value shape. DuckDB's NIF returns DATE as `{y, m, d}`, DECIMAL(≤18) as `{value, width, scale}`, and INTERVAL as `{months, days, microseconds}` — identical 3-int-tuple shapes that cannot be told apart without column types, which duckdbex does not expose for results. Raw reads (`Ecto.Adapters.SQL.query!`, `Repo.query`) of DECIMAL(≤18) columns now return `{value, width, scale}` tuples instead of `%Decimal{}`. Schema reads are unaffected: Ecto loaders know the column type and decode correctly. This is the cost of un-corrupting DATE and INTERVAL reads (see Fixed). HUGEINT `{high, low}` and 16-byte UUID binaries are still decoded — those shapes are unambiguous
-- **Decimals cross the NIF as strings, not floats**: Both adapters' `:decimal` dumpers and both protocols' raw-parameter encoding now send `Decimal.to_string/1` instead of `Decimal.to_float/1`. DuckDB casts string parameters to DECIMAL losslessly, while the float round-trip silently corrupted the low digits of wide decimals (verified with DECIMAL(30,10))
+- **Dropped Ecto adapters (`Ecto.Adapters.DuckDB`, `Ecto.Adapters.DuckLake`, `RawQuery`) and `:ecto_sql` dependency**: QuackLake is now laser-focused on easy DuckLake setup, shared-DB OTP pooling, querying, and lakehouse management.
+- **Dropped optional `:jason` dependency; bumped minimum runtime to Elixir `~> 1.18` / Erlang/OTP 27+**: Uses native Elixir `JSON` from stdlib.
+- **Upgraded to `duckdbex ~> 0.7.2` (DuckDB 2.0.x / DuckLake 1.1)**, `db_connection ~> 2.10`, `decimal ~> 2.0 or ~> 3.0`, `telemetry ~> 1.0`.
+- **Replaced broken `QuackLake.Snapshot.query_at/3` with `table_at/4` and `with_snapshot/4`**: Uses valid DuckLake `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)` and read-only snapshot attachments instead of invalid appended SQL.
+
+### Added
+
+- **Supervised OTP Lake (`use QuackLake.Lake, otp_app: :my_app`)**:
+  - `QuackLake.Database` GenServer owning a single shared DuckDB `DatabaseInstance` paired with a `DBConnection` pool (`QuackLake.Pool.Protocol`) under a `:rest_for_one` supervisor.
+  - Lake-bound facade (`query/2`, `query_one/2`, `execute/2`, `stream/2`, `transaction/2`, `with_appender/3`, `snapshots/0`, `current_snapshot/0`, `table_at/2`, `changes/4`, `checkpoint/0`, `health/1`, `tables/1`, `schemas/0`, `checkout/1`).
+  - Automatic `USE <lake_name>`, automatic extension inference (`postgres`/`sqlite`/`mysql`/`httpfs`/`azure`), top-level `:metadata_schema` (`METADATA_SCHEMA`), and automatic PostgreSQL `META_SECRET` creation for `{:postgres, ...}` catalogs.
+- **Full DuckLake 1.0 / 1.1 management modules**:
+  - `QuackLake.Maintenance`: plain, composable `checkpoint/2`, `flush_inlined_data/3`, `merge_adjacent_files/3`, `rewrite_data_files/3`, `expire_snapshots/3`, `cleanup_old_files/3`, `delete_orphaned_files/3` (with `dry_run: true` previews).
+  - `QuackLake.Options`: `list/2`, `set/4`, `apply/3` (global/schema/table scopes) and `apply_retry/2`.
+  - `QuackLake.Inspect` & `QuackLake.Health`: `settings/2`, `table_info/2`, `files/3`, and aggregated `health/3` diagnostics.
+  - `QuackLake.Transaction`: native NIF transactions, DuckLake commit attribution (`set_commit_message` with `author:`, `message:`, JSON-encoded `extra_info:`), and optimistic-concurrency conflict retry.
+  - `QuackLake.IO`: zero-copy `add_data_files/4` (`ducklake_add_data_files`), `import_parquet/3`, `export_parquet/4`.
+  - `QuackLake.Table`: `set_partitioned_by/3`, `reset_partitioned_by/2`, `set_sorted_by/3`, `reset_sorted_by/2`, `comment/3`, `comment_column/4`.
+  - `QuackLake.Snapshot`: `current/2`, `last_committed/2`, `table_at/4`, `with_snapshot/4`, `insertions/6`, `deletions/6`, `changes_stream/6`.
+  - `QuackLake.Appender.with_appender/4`: resource-safe bulk loading with `schema.table` support via `Duckdbex.appender/3` and lossless `Codec` encoding.
+  - `QuackLake.Secret`: added `:r2`, `:postgres`, `:huggingface`, `provider: :credential_chain`, `session_token:`, `scope:`, `or_replace:`, `persistent:`, and automatic MinIO defaults for `http://` S3 endpoints.
+  - `QuackLake.SQL` & `QuackLake.Codec`: centralized SQL quoting/escaping and `Duckdbex.column_types/1`-driven lossless decoding with zero-copy fast path.
+  - `:telemetry` spans for `[:quack_lake, :query]` and `[:quack_lake, :maintenance]`.
 
 ### Fixed
 
-- **`core_functions` extension handling**: DuckDB 1.5 moved core scalar/aggregate functions (`sum`, window aggregates, …) into the `core_functions` extension, which the duckdbex 0.4 build does not load by default. New `QuackLake.Connection.ensure_core_functions/2` loads it (installing on first use when not cached) during connection initialization in `QuackLake.Connection.open/1` and both DBConnection protocols. Honors `:auto_install_extensions` / `:auto_load_extensions` — users who disable them must install/load `core_functions` themselves, and a first-time install requires network access to fetch the extension
-- **DATE reads corrupted or unreadable**: The protocols' shape-guessing decode turned DATE `{2026, 7, 18}` into `Decimal.new("2.026E-15")` — schema `:date` fields raised on load, raw SQL DATE reads returned silent garbage. The ambiguous decode clause is removed (see Changed); `:date` schema fields now load correctly. Present since v0.2.7
-- **INTERVAL reads silently corrupted**: `INTERVAL 3 MONTH + 5 DAY` (`{3, 5, 0}`) decoded to `Decimal.new("3")`, destroying the day/microsecond parts. Raw INTERVAL reads now return the NIF-native `{months, days, microseconds}` tuple
-- **`:decimal` schema fields wider than 18 digits failed to load**: Wide decimals cross the NIF as `{{low, high}, width, scale}` hugeint pairs, which nothing decoded. New `Ecto.Adapters.DuckDB.Codec.decode_decimal/1` loader in both adapters handles narrow tuples, wide hugeint pairs, and negative values. Note: the pair is `{low, high}` — reversed from bare HUGEINT result values `{high, low}`
-- **`:time` and `:time_usec` schema fields failed to load**: DuckDB returns TIME as a 4-tuple `{hour, minute, second, microsecond}`, but the loader only matched 3-tuples. Both adapters now decode the 4-tuple (µs precision preserved via `:time_usec`)
-- **`:date`/`:time` schema inserts and raw temporal struct params rejected**: The NIF accepts only tuples, never Elixir structs, and requires TIME as a 4-tuple. New dumper steps convert `%Date{}` → `{y, m, d}` and `%Time{}` → `{h, m, s, µs}`; the protocols' raw-parameter encoding converts `%Date{}`, `%Time{}`, `%NaiveDateTime{}`, and `%DateTime{}` (via `DateTime.to_naive/1`) the same way
-- **Decimal parameter precision loss**: `%Decimal{}` query parameters went through `Decimal.to_float/1`, silently corrupting wide decimals (see Changed)
+- **NIF resource leaks & normal-scheduler GC stalls**: Explicitly calls `Duckdbex.release/1` on `close/1`, `disconnect/2`, after every query/stream/statement, and on appender/open error paths so native resources and DuckDB file locks are freed immediately on dirty I/O schedulers.
+- **Silent 16-byte string/BLOB corruption**: Removed `<<_::128>>` UUID-guessing heuristics that silently corrupted 16-byte strings (e.g. `"alice@domain.com"`) and blobs on read and write.
+- **DBConnection pool poisoning**: Fixed `handle_begin/2`, `handle_commit/2`, and `handle_rollback/2` to follow `DBConnection` 2.x return contracts using native `Duckdbex` transaction calls.
+- **Global `System.put_env("HOME", ...)` race condition**: Replaced with native `Duckdbex.create_config/0` + `set_config_option(cfg, "home_directory", dir)` and writability checks.
+- **SQL injection & secret log leaks**: All SQL builders now delegate to `QuackLake.SQL`; `QuackLake.Config` and `QuackLake.Config.Secret` redact sensitive fields in `Inspect`.
+- **Statically linked baseline extensions**: Skips redundant `INSTALL`/`LOAD` for `core_functions`, `parquet`, `json`, and `icu` (statically linked in `duckdbex >= 0.7`), and tries `LOAD` before `INSTALL` for airgapped environments.
+- **`QuackLake.Query.one/3` & `stream/3`**: `one/3` now uses `fetch_chunk/1` instead of materializing all rows; `stream/3` supports parameters, propagates errors, and releases cursors on early halt.
+- **`QuackLake.Error`**: Implements `Exception.message/1` (surfacing DuckDB reasons) and structured `:type` classification (`:conflict`, `:not_found`, `:syntax`, etc.).
 
 ## [0.2.8] - 2026-02-18
 

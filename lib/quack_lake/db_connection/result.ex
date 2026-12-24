@@ -1,11 +1,16 @@
 defmodule QuackLake.DBConnection.Result do
   @moduledoc """
-  Result struct for DBConnection protocol.
-
-  Represents the result of a DuckDB query execution.
+  Result struct returned by `DBConnection` queries in QuackLake.
   """
 
-  defstruct [:command, :columns, :rows, :num_rows]
+  alias QuackLake.Codec
+
+  defstruct [
+    :command,
+    :columns,
+    :rows,
+    :num_rows
+  ]
 
   @type t :: %__MODULE__{
           command: atom() | nil,
@@ -16,61 +21,28 @@ defmodule QuackLake.DBConnection.Result do
 
   @doc """
   Creates a new result struct.
-
-  ## Examples
-
-      iex> QuackLake.DBConnection.Result.new(:select, ["id", "name"], [[1, "Alice"]], 1)
-      %QuackLake.DBConnection.Result{command: :select, columns: ["id", "name"], rows: [[1, "Alice"]], num_rows: 1}
-
   """
-  @spec new(atom() | nil, [String.t()] | nil, [[term()]] | nil, non_neg_integer() | nil) :: t()
-  def new(command, columns, rows, num_rows) do
+  @spec new(keyword()) :: t()
+  def new(opts \\ []) do
+    rows = Keyword.get(opts, :rows, [])
+
     %__MODULE__{
-      command: command,
-      columns: columns,
+      command: Keyword.get(opts, :command),
+      columns: Keyword.get(opts, :columns, []),
       rows: rows,
-      num_rows: num_rows
+      num_rows: Keyword.get(opts, :num_rows, length(rows))
     }
   end
 
   @doc """
-  Creates an empty result for commands that don't return rows.
-
-  ## Examples
-
-      iex> QuackLake.DBConnection.Result.empty(:create_table)
-      %QuackLake.DBConnection.Result{command: :create_table, columns: nil, rows: nil, num_rows: 0}
-
-  """
-  @spec empty(atom()) :: t()
-  def empty(command) do
-    %__MODULE__{
-      command: command,
-      columns: nil,
-      rows: nil,
-      num_rows: 0
-    }
-  end
-
-  @doc """
-  Transforms result rows into a list of maps.
-
-  ## Examples
-
-      iex> result = %QuackLake.DBConnection.Result{columns: ["id", "name"], rows: [[1, "Alice"], [2, "Bob"]]}
-      iex> QuackLake.DBConnection.Result.to_maps(result)
-      [%{"id" => 1, "name" => "Alice"}, %{"id" => 2, "name" => "Bob"}]
-
+  Converts the result rows to a list of maps keyed by column name.
   """
   @spec to_maps(t()) :: [map()]
   def to_maps(%__MODULE__{columns: nil}), do: []
   def to_maps(%__MODULE__{rows: nil}), do: []
+  def to_maps(%__MODULE__{rows: []}), do: []
 
   def to_maps(%__MODULE__{columns: columns, rows: rows}) do
-    Enum.map(rows, fn row ->
-      columns
-      |> Enum.zip(row)
-      |> Map.new()
-    end)
+    Codec.rows_to_maps(rows, columns)
   end
 end

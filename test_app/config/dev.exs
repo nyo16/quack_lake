@@ -1,33 +1,11 @@
 import Config
 
-# DuckDB Repo (single writer, file-based)
-# pool_size must be 1 for DuckDB due to single-writer semantics
-config :test_app, TestApp.Repo,
-  adapter: Ecto.Adapters.DuckDB,
-  database: "priv/test_app.duckdb",
-  pool_size: 1
-
-# DuckLake Repo (concurrent writers, PostgreSQL catalog + S3)
-config :test_app, TestApp.LakeRepo,
-  adapter: Ecto.Adapters.DuckLake,
-  database:
-    "ducklake:postgres:host=localhost;port=5432;database=ducklake_catalog;user=quacklake;password=quacklake_secret;ducklake_alias=test_lake",
-  pool_size: 3,
-  lake_name: "lake",
-  data_path: "s3://quacklake-test/test_app_data",
-  extensions: [:httpfs],
-  secrets: [
-    {:minio_s3,
-     [
-       type: :s3,
-       key_id: "minioadmin",
-       secret: "minioadmin123",
-       region: "us-east-1",
-       endpoint: "localhost:9000",
-       use_ssl: false,
-       url_style: :path
-     ]}
-  ]
+# Supervised local DuckLake (shared DuckDB instance + DBConnection pool)
+config :test_app, TestApp.Lake,
+  catalog: "priv/test_app.ducklake",
+  lake_name: "demo_lake",
+  pool_size: 4,
+  options: [parquet_compression: "zstd", data_inlining_row_limit: 50]
 
 # PostgreSQL connection for postgres_scanner demos
 config :test_app, :postgres,

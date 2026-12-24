@@ -1,200 +1,194 @@
 defmodule QuackLake.Appender do
   @moduledoc """
-  High-performance bulk insert API using DuckDB's Appender.
+  High-performance bulk data loading using DuckDB's native Appender API.
 
-  The Appender is significantly faster than INSERT statements for bulk data
-  loading (10-100x faster for large datasets). It batches rows and flushes
-  them efficiently to the database.
+  Uses `QuackLake.Codec.encode_param/1` for lossless Elixir value encoding
+  (`%Decimal{}`, `%Date{}`, `%Time{}`, `%NaiveDateTime{}`, `%DateTime{}`, hugeints)
+  and guarantees proper `appender_close/1` + `Duckdbex.release/1` cleanup on
+  errors via `with_appender/4`.
 
-  ## How It Works
+  ## Recommended Usage (`with_appender/4`)
 
-  The Appender buffers rows in memory and writes them in optimized batches
-  to the underlying storage. This avoids the overhead of parsing and planning
-  individual INSERT statements.
+      {:ok, :done} =
+        QuackLake.Appender.with_appender(conn, "events", [], fn appender ->
+          :ok = QuackLake.Appender.append_rows(appender, [
+            [1, "click", ~U[2026-12-24 10:00:00Z]],
+            [2, "view", ~U[2026-12-24 10:01:00Z]]
+          ])
+          :done
+        end)
 
-  ## Usage
+  ## Schema-Qualified Tables
 
-      {:ok, conn} = QuackLake.open()
-
-      # Create an appender for a table
-      {:ok, appender} = QuackLake.Appender.new(conn, "users")
-
-      # Append rows (must match column order)
-      QuackLake.Appender.append(appender, [1, "Alice", "alice@example.com"])
-      QuackLake.Appender.append(appender, [2, "Bob", "bob@example.com"])
-
-      # Or append multiple rows at once
-      QuackLake.Appender.append_rows(appender, [
-        [3, "Carol", "carol@example.com"],
-        [4, "Dave", "dave@example.com"]
-      ])
-
-      # Close flushes remaining rows
-      QuackLake.Appender.close(appender)
-
-  ## Transaction Semantics
-
-  - Appenders write data directly to the table (no transaction needed)
-  - Data is visible to other queries after `flush/1` or `close/1`
-  - If the process crashes before close, buffered data is lost
-
-  ## Performance Tips
-
-  1. **Batch size**: Append many rows before flushing
-  2. **Column order**: Ensure row values match table column order exactly
-  3. **Type matching**: Provide values in the correct type (avoids conversions)
-  4. **Streaming**: For very large files, flush periodically to avoid memory issues
-
-  ## When to Use Appender vs INSERT
-
-  | Scenario | Recommendation |
-  |----------|----------------|
-  | Loading > 10,000 rows | Use Appender |
-  | Single row insert | Use INSERT |
-  | Need transaction rollback | Use INSERT in transaction |
-  | Streaming data processing | Use Appender with periodic flush |
+      QuackLake.Appender.new(conn, "analytics.events")
+      QuackLake.Appender.new(conn, "analytics", "events")
 
   """
 
-  defstruct [:ref, :table, :conn]
+  alias QuackLake.{Codec, Error}
+
+  defstruct [:ref, :conn, :schema, :table]
 
   @type t :: %__MODULE__{
-          ref: reference(),
-          table: String.t(),
-          conn: reference()
+          ref: Duckdbex.appender(),
+          conn: Duckdbex.connection(),
+          schema: String.t() | nil,
+          table: String.t()
         }
 
   @doc """
-  Creates an appender for a table.
+  Creates a new Appender for `table` (supports `"table"` or `"schema.table"`).
 
-  The table must exist and have a defined schema. Values appended
-  must match the column order and types of the table.
-
-  ## Examples
-
-      {:ok, appender} = QuackLake.Appender.new(conn, "users")
-
-      # With schema prefix
-      {:ok, appender} = QuackLake.Appender.new(conn, "analytics.events")
-
+  Keep `conn` alive until `close/1` succeeds. Prefer `with_appender/4` for
+  automatic cleanup.
   """
-  @spec new(reference(), String.t()) :: {:ok, t()} | {:error, term()}
+  @spec new(Duckdbex.connection(), String.t()) :: {:ok, t()} | {:error, Error.t()}
   def new(conn, table) when is_reference(conn) and is_binary(table) do
-    case Duckdbex.appender(conn, table) do
-      {:ok, ref} ->
-        {:ok, %__MODULE__{ref: ref, table: table, conn: conn}}
-
-      {:error, reason} ->
-        {:error, reason}
+    case String.split(table, ".", parts: 2) do
+      [schema, tbl] -> new(conn, schema, tbl)
+      [tbl] -> open_appender(conn, nil, tbl)
     end
   end
 
   @doc """
-  Creates an appender for a table, raising on error.
-
-  ## Examples
-
-      appender = QuackLake.Appender.new!(conn, "users")
-
+  Creates a new Appender for `table` inside `schema` using 3-arity `Duckdbex.appender/3`.
   """
-  @spec new!(reference(), String.t()) :: t()
+  @spec new(Duckdbex.connection(), String.t(), String.t()) :: {:ok, t()} | {:error, Error.t()}
+  def new(conn, schema, table)
+      when is_reference(conn) and is_binary(schema) and is_binary(table) do
+    open_appender(conn, schema, table)
+  end
+
+  @doc """
+  Creates a new Appender, raising `QuackLake.Error` on failure.
+  """
+  @spec new!(Duckdbex.connection(), String.t()) :: t()
   def new!(conn, table) do
     case new(conn, table) do
-      {:ok, appender} ->
-        appender
-
-      {:error, reason} ->
-        raise QuackLake.Error, message: "Failed to create appender", reason: reason
+      {:ok, appender} -> appender
+      {:error, error} -> raise error
     end
   end
 
   @doc """
-  Appends a single row to the appender.
-
-  The row must be a list of values matching the table's column order.
-
-  ## Examples
-
-      :ok = QuackLake.Appender.append(appender, [1, "Alice", "alice@example.com"])
-
+  Creates a new schema-qualified Appender, raising `QuackLake.Error` on failure.
   """
-  @spec append(t(), [term()]) :: :ok | {:error, term()}
-  def append(%__MODULE__{ref: ref}, row) when is_list(row) do
-    Duckdbex.appender_add_row(ref, row)
+  @spec new!(Duckdbex.connection(), String.t(), String.t()) :: t()
+  def new!(conn, schema, table) do
+    case new(conn, schema, table) do
+      {:ok, appender} -> appender
+      {:error, error} -> raise error
+    end
   end
 
   @doc """
-  Appends multiple rows at once.
+  Opens an Appender, executes `fun.(appender)`, and guarantees flush + close
+  (and `Duckdbex.release/1` on error or exception).
 
-  More efficient than calling `append/2` in a loop for small batches.
+  ## Options
 
-  ## Examples
-
-      rows = [
-        [1, "Alice", "alice@example.com"],
-        [2, "Bob", "bob@example.com"],
-        [3, "Carol", "carol@example.com"]
-      ]
-      :ok = QuackLake.Appender.append_rows(appender, rows)
+    * `:schema` - Optional schema name (alternative to passing `"schema.table"`).
 
   """
-  @spec append_rows(t(), [[term()]]) :: :ok | {:error, term()}
-  def append_rows(%__MODULE__{ref: ref}, rows) when is_list(rows) do
-    Duckdbex.appender_add_rows(ref, rows)
-  end
+  @spec with_appender(Duckdbex.connection(), String.t(), keyword(), (t() -> result)) ::
+          {:ok, result} | {:error, Error.t()}
+        when result: var
+  def with_appender(conn, table, opts \\ [], fun)
+      when is_reference(conn) and is_binary(table) and is_function(fun, 1) do
+    opened =
+      case Keyword.get(opts, :schema) do
+        nil -> new(conn, table)
+        schema -> new(conn, schema, table)
+      end
 
-  @doc """
-  Flushes buffered rows to the database.
+    with {:ok, appender} <- opened do
+      try do
+        result = fun.(appender)
 
-  Rows are automatically flushed when the appender is closed,
-  but you can flush manually for checkpointing during large imports.
-
-  After flush, the appended data becomes visible to other queries.
-
-  ## Examples
-
-      # Flush every 10,000 rows for progress tracking
-      records
-      |> Stream.with_index()
-      |> Enum.each(fn {record, idx} ->
-        QuackLake.Appender.append(appender, record)
-
-        if rem(idx, 10_000) == 0 do
-          QuackLake.Appender.flush(appender)
-          IO.puts("Flushed \#{idx} rows")
+        case close(appender) do
+          :ok -> {:ok, result}
+          {:error, _} = err -> err
         end
-      end)
+      rescue
+        e ->
+          Duckdbex.release(appender.ref)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          Duckdbex.release(appender.ref)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    end
+  end
 
+  @doc """
+  Appends a single row (list of column values in table order).
+
+  For bulk loading, prefer `append_rows/2` to batch NIF calls.
   """
-  @spec flush(t()) :: :ok | {:error, term()}
+  @spec append(t(), list()) :: :ok | {:error, Error.t()}
+  def append(%__MODULE__{ref: ref}, row) when is_list(row) do
+    encoded = Enum.map(row, &Codec.encode_param/1)
+
+    case Duckdbex.appender_add_row(ref, encoded) do
+      :ok -> :ok
+      {:error, reason} -> {:error, Error.wrap(reason)}
+    end
+  end
+
+  @doc """
+  Appends multiple rows in a single NIF batch call.
+  """
+  @spec append_rows(t(), [list()]) :: :ok | {:error, Error.t()}
+  def append_rows(%__MODULE__{ref: ref}, rows) when is_list(rows) do
+    encoded = Enum.map(rows, fn row -> Enum.map(row, &Codec.encode_param/1) end)
+
+    case Duckdbex.appender_add_rows(ref, encoded) do
+      :ok -> :ok
+      {:error, reason} -> {:error, Error.wrap(reason)}
+    end
+  end
+
+  @doc """
+  Flushes buffered rows to DuckDB without closing the appender.
+  """
+  @spec flush(t()) :: :ok | {:error, Error.t()}
   def flush(%__MODULE__{ref: ref}) do
-    Duckdbex.appender_flush(ref)
+    case Duckdbex.appender_flush(ref) do
+      :ok -> :ok
+      {:error, reason} -> {:error, Error.wrap(reason)}
+    end
   end
 
   @doc """
-  Closes the appender and flushes any remaining rows.
+  Flushes buffered rows and closes the appender.
 
-  Always call this when done appending to ensure all data is written.
-  After closing, the appender cannot be used again.
-
-  ## Examples
-
-      QuackLake.Appender.close(appender)
-
+  If closing fails, explicitly calls `Duckdbex.release/1` on the appender resource
+  so it is cleaned up on a dirty scheduler rather than leaking to GC.
   """
-  @spec close(t()) :: :ok | {:error, term()}
+  @spec close(t()) :: :ok | {:error, Error.t()}
   def close(%__MODULE__{ref: ref}) do
-    Duckdbex.appender_close(ref)
+    case Duckdbex.appender_close(ref) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Duckdbex.release(ref)
+        {:error, Error.wrap(reason)}
+    end
   end
 
-  @doc """
-  Returns the table name for this appender.
+  defp open_appender(conn, nil, table) do
+    case Duckdbex.appender(conn, table) do
+      {:ok, ref} -> {:ok, %__MODULE__{ref: ref, conn: conn, schema: nil, table: table}}
+      {:error, reason} -> {:error, Error.wrap(reason)}
+    end
+  end
 
-  ## Examples
-
-      "users" = QuackLake.Appender.table(appender)
-
-  """
-  @spec table(t()) :: String.t()
-  def table(%__MODULE__{table: table}), do: table
+  defp open_appender(conn, schema, table) do
+    case Duckdbex.appender(conn, schema, table) do
+      {:ok, ref} -> {:ok, %__MODULE__{ref: ref, conn: conn, schema: schema, table: table}}
+      {:error, reason} -> {:error, Error.wrap(reason)}
+    end
+  end
 end

@@ -3,93 +3,62 @@ defmodule QuackLake.ErrorTest do
 
   alias QuackLake.Error
 
-  describe "exception/1 with keyword list" do
-    test "creates error with message" do
-      error = Error.exception(message: "Something went wrong")
-
-      assert error.message == "Something went wrong"
-      assert error.reason == nil
-    end
-
-    test "creates error with message and reason" do
+  describe "exception/1 and message/1" do
+    test "creates error with message and reason and surfaces both in Exception.message/1" do
       error = Error.exception(message: "Connection failed", reason: :timeout)
 
-      assert error.message == "Connection failed"
+      assert %Error{} = error
       assert error.reason == :timeout
+      assert Exception.message(error) == "Connection failed: :timeout"
     end
 
-    test "uses default message when not provided" do
-      error = Error.exception(reason: :timeout)
+    test "uses formatted reason when message is omitted" do
+      error = Error.exception(reason: "Catalog Error: Table does not exist")
 
-      assert error.message == "QuackLake error"
-      assert error.reason == :timeout
+      assert error.type == :not_found
+      assert Exception.message(error) == "Catalog Error: Table does not exist"
     end
 
-    test "uses default message for empty opts" do
-      error = Error.exception([])
+    test "creates error from binary" do
+      error = Error.exception("Parser Error: syntax error near FROM")
 
-      assert error.message == "QuackLake error"
-      assert error.reason == nil
-    end
-  end
-
-  describe "exception/1 with binary" do
-    test "creates error with message only" do
-      error = Error.exception("Something went wrong")
-
-      assert error.message == "Something went wrong"
-      assert error.reason == nil
-    end
-  end
-
-  describe "wrap/1" do
-    test "wraps binary error tuple" do
-      error = Error.wrap({:error, "Connection refused"})
-
-      assert error.message == "Connection refused"
-      assert error.reason == "Connection refused"
+      assert error.message == "Parser Error: syntax error near FROM"
+      assert error.type == :syntax
     end
 
-    test "wraps non-binary error tuple" do
-      error = Error.wrap({:error, {:timeout, 5000}})
-
-      assert error.message == "{:timeout, 5000}"
-      assert error.reason == {:timeout, 5000}
-    end
-
-    test "wraps arbitrary term" do
-      error = Error.wrap(:unexpected_value)
-
-      assert error.message == ":unexpected_value"
-      assert error.reason == :unexpected_value
-    end
-
-    test "wraps complex struct" do
-      term = %{type: :error, code: 500}
-      error = Error.wrap(term)
-
-      assert error.message == inspect(term)
-      assert error.reason == term
-    end
-  end
-
-  describe "Exception behaviour" do
-    test "can be raised with message" do
-      assert_raise Error, "Test error", fn ->
-        raise Error, "Test error"
+    test "can be raised as an exception" do
+      assert_raise Error, "Query failed: table missing", fn ->
+        raise Error, message: "Query failed", reason: "table missing"
       end
     end
+  end
 
-    test "can be raised with options" do
-      assert_raise Error, "Custom message", fn ->
-        raise Error, message: "Custom message", reason: :test
-      end
+  describe "wrap/2 and classification" do
+    test "classifies conflict errors and detects them via conflict?/1" do
+      err =
+        Error.wrap({:error, "TransactionContext Error: Failed to commit: write-write conflict"})
+
+      assert err.type == :conflict
+      assert Error.conflict?(err)
+      assert Error.conflict?({:error, err})
+      refute Error.conflict?(Error.wrap("Parser Error: bad sql"))
     end
 
-    test "message/1 returns the message" do
-      error = Error.exception(message: "Test error")
+    test "classifies common DuckDB error categories" do
+      assert Error.classify("Catalog Error: Table with name foo does not exist!") == :not_found
+      assert Error.classify("Parser Error: syntax error") == :syntax
+      assert Error.classify("Extension 'foo' not found") == :extension
+      assert Error.classify("IO Error: Could not set lock on file") == :io
+      assert Error.classify("Constraint Error: NOT NULL constraint failed") == :constraint
+      assert Error.classify("Binder Error: Referenced column not found") == :invalid_argument
+      assert Error.classify("cannot start a transaction within a transaction") == :transaction
+      assert Error.classify("some unexpected thing") == :unknown
+    end
 
-      assert Exception.message(error) == "Test error"
+    test "preserves sql metadata when wrapping" do
+      err = Error.wrap({:error, "Catalog Error: nope"}, sql: "SELECT * FROM nope")
+      assert err.sql == "SELECT * FROM nope"
+      assert err.type == :not_found
     end
   end
 end

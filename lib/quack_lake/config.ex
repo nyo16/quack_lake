@@ -1,52 +1,75 @@
 defmodule QuackLake.Config do
   @moduledoc """
-  Configuration struct for QuackLake connections.
+  Unified declarative configuration for both standalone `QuackLake.open/1` connections
+  and supervised `use QuackLake.Lake` modules.
 
-  Supports both the raw QuackLake API and Ecto adapter configuration.
+  Redacts `:secrets` and `:parsed_secrets` in `Inspect` output so credentials
+  never leak into logs or crash reports.
 
-  ## Raw API Configuration
+  ## Examples
 
-      config = QuackLake.Config.new(path: "data.duckdb")
-      {:ok, conn} = QuackLake.Connection.open(config)
+      # Local file-backed DuckLake
+      QuackLake.Config.new(
+        catalog: "priv/analytics.ducklake",
+        lake_name: "analytics"
+      )
 
-  ## Ecto Adapter Configuration
-
-      # config/config.exs
-      config :my_app, MyApp.Repo,
-        adapter: Ecto.Adapters.DuckDB,
-        database: "priv/data.duckdb",
-        extensions: [:httpfs, {:spatial, source: :core}],
+      # Production PostgreSQL metadata catalog + S3 storage (using AWS IAM credential chain)
+      QuackLake.Config.new(
+        catalog: {:postgres, host: "db.internal", database: "ducklake", user: "app", password: "secret"},
+        lake_name: "lake",
+        data_path: "s3://my-bucket/lake/",
         secrets: [
-          {:my_s3, [type: :s3, key_id: "...", secret: "...", region: "us-east-1"]}
-        ]
+          {:s3_iam, [type: :s3, provider: :credential_chain, region: "us-east-1"]}
+        ],
+        attach_opts: [encrypted: true],
+        options: [parquet_compression: "zstd", data_inlining_row_limit: 100],
+        duckdb: [threads: 4, memory_limit: "2GB"],
+        pool_size: 4
+      )
 
   """
 
   alias QuackLake.Config.{Attach, Extension, Secret}
+  alias QuackLake.Lake
+
+  @derive {Inspect, except: [:secrets, :parsed_secrets, :catalog]}
 
   defstruct [
-    # Database path (nil for in-memory)
+    # Host DuckDB file path (nil = :memory:, recommended for DuckLake)
     :path,
-    # For Ecto compatibility
-    :database,
-    # Data path for DuckLake (S3, local, etc.)
-    :data_path,
-    # Custom lake name (overrides auto-generated name from path)
+    # Primary DuckLake catalog spec (string or {:local | :sqlite | :postgres | :mysql, ...})
+    :catalog,
+    # Alias for the primary DuckLake (defaults to "lake" when :catalog is set)
     :lake_name,
-    # Override DuckDB home directory (for container environments)
+    # Data storage path for the primary DuckLake (local, s3://, gs://, az://, r2://)
+    :data_path,
+    # Schema in the catalog database for DuckLake metadata tables (e.g. Postgres schema)
+    :metadata_schema,
+    # Override DuckDB home directory (for containers)
     :home_directory,
-    # Connection pool size (1 for DuckDB, configurable for DuckLake)
-    pool_size: 1,
-    # Extensions to install/load
+    # Extra DuckLake ATTACH options for the primary catalog
+    attach_opts: [],
+    # Whether to run USE <lake_name> on each connection when :catalog is set
+    use_lake: true,
+    # Native DuckDB DBConfig options (e.g. threads: 4, memory_limit: "2GB")
+    duckdb: [],
+    # Connection pool size for supervised QuackLake.Lake
+    pool_size: 4,
+    # Additional DuckDB extensions
     extensions: [],
-    # Secrets for cloud storage
+    # DuckDB secrets
     secrets: [],
-    # Databases to attach
+    # Additional attached databases/lakes
     attach: [],
-    # Legacy options
+    # DuckLake options to apply to the primary lake on startup
+    options: [],
+    # DuckLake optimistic concurrency retry settings (session-level)
+    retry: [],
+    # Extension auto-install / auto-load flags
     auto_install_extensions: true,
     auto_load_extensions: true,
-    # Parsed config structs (populated by from_ecto_opts/1)
+    # Parsed structs
     parsed_extensions: [],
     parsed_secrets: [],
     parsed_attach: []
@@ -54,14 +77,20 @@ defmodule QuackLake.Config do
 
   @type t :: %__MODULE__{
           path: String.t() | nil,
-          database: String.t() | nil,
-          data_path: String.t() | nil,
+          catalog: Lake.catalog_spec() | nil,
           lake_name: String.t() | nil,
+          data_path: String.t() | nil,
+          metadata_schema: String.t() | nil,
+          attach_opts: keyword(),
+          use_lake: boolean(),
           home_directory: String.t() | nil,
+          duckdb: keyword() | map(),
           pool_size: pos_integer(),
-          extensions: [atom() | {atom(), keyword()}],
-          secrets: [{atom(), keyword()}],
-          attach: [{String.t(), keyword()}],
+          extensions: [Extension.t() | atom() | String.t() | {atom() | String.t(), keyword()}],
+          secrets: [Secret.t() | {atom() | String.t(), keyword()}],
+          attach: [Attach.t() | {Lake.catalog_spec(), keyword()}],
+          options: keyword() | map(),
+          retry: keyword(),
           auto_install_extensions: boolean(),
           auto_load_extensions: boolean(),
           parsed_extensions: [Extension.t()],
@@ -70,147 +99,185 @@ defmodule QuackLake.Config do
         }
 
   @doc """
-  Creates a new config from keyword options.
-
-  ## Options
-
-    * `:path` - Path to the DuckDB database file. Defaults to `nil` (in-memory).
-    * `:database` - Alias for `:path` (Ecto compatibility).
-    * `:pool_size` - Connection pool size. Defaults to `1`.
-    * `:extensions` - List of extensions to install and load.
-    * `:secrets` - List of secrets for cloud storage access.
-    * `:attach` - List of databases to attach.
-    * `:home_directory` - Override DuckDB home directory. Useful in container environments
-      where `HOME` is unset or points to a non-writable path. Defaults to `nil` (auto-detected).
-    * `:auto_install_extensions` - Whether to auto-install required extensions. Defaults to `true`.
-    * `:auto_load_extensions` - Whether to auto-load required extensions. Defaults to `true`.
-
-  ## Examples
-
-      iex> QuackLake.Config.new()
-      %QuackLake.Config{path: nil, auto_install_extensions: true, auto_load_extensions: true}
-
-      iex> QuackLake.Config.new(path: "data.duckdb")
-      %QuackLake.Config{path: "data.duckdb", auto_install_extensions: true, auto_load_extensions: true}
-
-      iex> QuackLake.Config.new(database: "data.duckdb", extensions: [:httpfs])
-      %QuackLake.Config{path: "data.duckdb", database: "data.duckdb", extensions: [:httpfs]}
-
+  Creates a `%QuackLake.Config{}` from keyword options or returns an existing `%QuackLake.Config{}`.
   """
-  @spec new(keyword()) :: t()
-  def new(opts \\ []) do
+  @spec new(keyword() | t()) :: t()
+  def new(opts \\ [])
+  def new(%__MODULE__{} = config), do: config
+
+  def new(opts) when is_list(opts) do
     path = opts[:path] || opts[:database]
+    catalog = opts[:catalog]
+    lake_name = normalize_lake_name(opts[:lake_name], catalog)
+    extensions = Keyword.get(opts, :extensions, [])
+    secrets = Keyword.get(opts, :secrets, [])
+    attach = Keyword.get(opts, :attach, [])
 
     %__MODULE__{
       path: path,
-      database: opts[:database],
+      catalog: catalog,
+      lake_name: lake_name,
       data_path: opts[:data_path],
-      lake_name: opts[:lake_name],
+      metadata_schema: opts[:metadata_schema],
+      attach_opts: Keyword.get(opts, :attach_opts, []),
+      use_lake: Keyword.get(opts, :use_lake, catalog != nil),
       home_directory: opts[:home_directory],
-      pool_size: Keyword.get(opts, :pool_size, 1),
-      extensions: Keyword.get(opts, :extensions, []),
-      secrets: Keyword.get(opts, :secrets, []),
-      attach: Keyword.get(opts, :attach, []),
+      duckdb: Keyword.get(opts, :duckdb, []),
+      pool_size: Keyword.get(opts, :pool_size, 4),
+      extensions: extensions,
+      secrets: secrets,
+      attach: attach,
+      options: Keyword.get(opts, :options, []),
+      retry: Keyword.get(opts, :retry, []),
       auto_install_extensions: Keyword.get(opts, :auto_install_extensions, true),
-      auto_load_extensions: Keyword.get(opts, :auto_load_extensions, true)
+      auto_load_extensions: Keyword.get(opts, :auto_load_extensions, true),
+      parsed_extensions: Extension.parse_all(extensions),
+      parsed_secrets: Secret.parse_all(secrets),
+      parsed_attach: Attach.parse_all(attach)
     }
   end
 
   @doc """
-  Creates a Config from Ecto repo options.
-
-  Parses extensions, secrets, and attach configurations into their
-  respective structs for easier handling during connection setup.
-
-  ## Examples
-
-      iex> opts = [database: "data.duckdb", extensions: [:httpfs, {:spatial, source: :core}]]
-      iex> config = QuackLake.Config.from_ecto_opts(opts)
-      iex> length(config.parsed_extensions)
-      2
-
-  """
-  @spec from_ecto_opts(keyword()) :: t()
-  def from_ecto_opts(opts) do
-    config = new(opts)
-
-    %{
-      config
-      | parsed_extensions: Extension.parse_all(config.extensions),
-        parsed_secrets: Secret.parse_all(config.secrets),
-        parsed_attach: Attach.parse_all(config.attach)
-    }
-  end
-
-  @doc """
-  Returns the effective database path.
-
-  Prefers `:database` over `:path` for Ecto compatibility.
+  Returns the host DuckDB database path (`nil` means `:memory:`).
   """
   @spec database_path(t()) :: String.t() | nil
-  def database_path(%__MODULE__{database: db}) when is_binary(db), do: db
   def database_path(%__MODULE__{path: path}), do: path
 
   @doc """
-  Checks if this is an in-memory database configuration.
+  Returns `true` if the host DuckDB database is in-memory.
   """
   @spec in_memory?(t()) :: boolean()
-  def in_memory?(%__MODULE__{} = config) do
-    database_path(config) == nil
-  end
+  def in_memory?(%__MODULE__{path: nil}), do: true
+  def in_memory?(%__MODULE__{path: ":memory:"}), do: true
+  def in_memory?(%__MODULE__{}), do: false
 
   @doc """
-  Checks if this configuration has extensions to install/load.
+  Checks if this configuration has extensions configured.
   """
   @spec has_extensions?(t()) :: boolean()
-  def has_extensions?(%__MODULE__{extensions: exts}) when length(exts) > 0, do: true
+  def has_extensions?(%__MODULE__{extensions: [_ | _]}), do: true
   def has_extensions?(%__MODULE__{}), do: false
 
   @doc """
-  Checks if this configuration has secrets to create.
+  Checks if this configuration has secrets configured.
   """
   @spec has_secrets?(t()) :: boolean()
-  def has_secrets?(%__MODULE__{secrets: secrets}) when length(secrets) > 0, do: true
+  def has_secrets?(%__MODULE__{secrets: [_ | _]}), do: true
   def has_secrets?(%__MODULE__{}), do: false
 
   @doc """
-  Checks if this configuration has databases to attach.
+  Checks if this configuration has additional attachments configured.
   """
   @spec has_attachments?(t()) :: boolean()
-  def has_attachments?(%__MODULE__{attach: attach}) when length(attach) > 0, do: true
+  def has_attachments?(%__MODULE__{attach: [_ | _]}), do: true
   def has_attachments?(%__MODULE__{}), do: false
 
   @doc """
-  Resolves the effective home directory for DuckDB.
+  Infers required DuckDB extensions based on catalog backend and data_path/secrets.
+  """
+  @spec required_extensions(t()) :: [Extension.t()]
+  def required_extensions(%__MODULE__{} = config) do
+    inferred =
+      []
+      |> maybe_add_catalog_ext(config.catalog)
+      |> maybe_add_storage_ext(config.data_path)
+      |> maybe_add_secret_exts(config.parsed_secrets)
+      |> Enum.uniq()
+      |> Enum.map(&Extension.parse/1)
 
-  DuckDB requires a writable home directory for extension caching and catalog
-  operations. In container environments (Docker, Kubernetes), `HOME` is often
-  `/nonexistent` or missing, causing `IO Error: Can't find the home directory`.
+    existing_names =
+      MapSet.new(config.parsed_extensions, fn ext -> to_string(ext.name) end)
+
+    extra =
+      Enum.reject(inferred, fn ext -> MapSet.member?(existing_names, to_string(ext.name)) end)
+
+    extra ++ config.parsed_extensions
+  end
+
+  @doc """
+  Resolves a writable home directory for DuckDB.
 
   Resolution order:
 
     1. Explicit `:home_directory` from config (if set)
-    2. `DUCKDB_HOME` environment variable (if set and directory exists)
-    3. Current `HOME` environment variable (if set and directory exists)
-    4. `"/tmp"` as final fallback
+    2. `DUCKDB_HOME` environment variable (if directory exists and is writable)
+    3. `HOME` environment variable (if directory exists and is writable)
+    4. `System.tmp_dir!()` as final fallback
 
   """
   @spec resolve_home_directory(t()) :: String.t()
   def resolve_home_directory(%__MODULE__{home_directory: dir}) when is_binary(dir), do: dir
 
   def resolve_home_directory(%__MODULE__{}) do
-    with :error <- check_env_dir("DUCKDB_HOME"),
-         :error <- check_env_dir("HOME") do
-      "/tmp"
+    with :error <- check_writable_env_dir("DUCKDB_HOME"),
+         :error <- check_writable_env_dir("HOME") do
+      System.tmp_dir!()
     else
       {:ok, dir} -> dir
     end
   end
 
-  defp check_env_dir(var) do
+  defp normalize_lake_name(nil, nil), do: nil
+  defp normalize_lake_name(nil, _catalog), do: "lake"
+  defp normalize_lake_name(name, _catalog) when is_atom(name), do: Atom.to_string(name)
+  defp normalize_lake_name(name, _catalog) when is_binary(name), do: name
+
+  defp check_writable_env_dir(var) do
     case System.get_env(var) do
       nil -> :error
-      dir -> if File.dir?(dir), do: {:ok, dir}, else: :error
+      "" -> :error
+      dir -> if writable_dir?(dir), do: {:ok, dir}, else: :error
     end
+  end
+
+  defp writable_dir?(dir) do
+    case File.stat(dir) do
+      {:ok, %File.Stat{type: :directory, access: access}} when access in [:read_write, :write] ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  defp maybe_add_catalog_ext(exts, {:postgres, _}), do: exts ++ [:postgres]
+  defp maybe_add_catalog_ext(exts, {:sqlite, _}), do: exts ++ [:sqlite]
+  defp maybe_add_catalog_ext(exts, {:mysql, _}), do: exts ++ [:mysql]
+
+  defp maybe_add_catalog_ext(exts, uri) when is_binary(uri) do
+    cond do
+      String.contains?(uri, "postgres:") -> exts ++ [:postgres]
+      String.contains?(uri, "sqlite:") -> exts ++ [:sqlite]
+      String.contains?(uri, "mysql:") -> exts ++ [:mysql]
+      true -> exts
+    end
+  end
+
+  defp maybe_add_catalog_ext(exts, _), do: exts
+
+  defp maybe_add_storage_ext(exts, path) when is_binary(path) do
+    cond do
+      String.starts_with?(path, ["s3://", "r2://", "gs://", "gcs://", "http://", "https://"]) ->
+        exts ++ [:httpfs]
+
+      String.starts_with?(path, ["az://", "abfss://", "azure://"]) ->
+        exts ++ [:azure]
+
+      true ->
+        exts
+    end
+  end
+
+  defp maybe_add_storage_ext(exts, _), do: exts
+
+  defp maybe_add_secret_exts(exts, secrets) do
+    Enum.reduce(secrets, exts, fn %Secret{type: type}, acc ->
+      case type do
+        t when t in [:s3, :r2, :gcs, :huggingface] -> acc ++ [:httpfs]
+        :azure -> acc ++ [:azure]
+        :postgres -> acc ++ [:postgres]
+        _ -> acc
+      end
+    end)
   end
 end

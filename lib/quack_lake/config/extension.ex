@@ -1,135 +1,94 @@
 defmodule QuackLake.Config.Extension do
   @moduledoc """
-  Extension configuration parser for DuckDB extensions.
+  Declarative extension specification for `QuackLake.Config`.
 
-  Supports multiple configuration formats:
+  ## Formats
 
-      # Simple atom - installs and loads from default repository
       :httpfs
-
-      # Tuple with options
+      "httpfs"
       {:spatial, source: :core}
-      {:ducklake, source: :core, install: true, load: true}
-
-      # Custom source URL
-      {:my_extension, source: "https://example.com/extensions"}
-
-  ## Sources
-
-    * `:core` - Core extensions bundled with DuckDB
-    * `:community` - Community extensions from DuckDB community repository
-    * `"url"` - Custom URL for extension download
+      {:ducklake, source: :core, load: true}
+      {:h3, source: :community}
+      {:custom, source: "https://extensions.example.com", install: true, load: true}
 
   """
 
+  alias QuackLake.Extension
+
   @type source :: :core | :community | String.t() | nil
 
-  defstruct [:name, :source, install: true, load: true]
+  defstruct [
+    :name,
+    source: nil,
+    install: true,
+    load: true
+  ]
 
   @type t :: %__MODULE__{
-          name: atom(),
+          name: atom() | String.t(),
           source: source(),
           install: boolean(),
           load: boolean()
         }
 
   @doc """
-  Parses an extension configuration into an Extension struct.
-
-  ## Examples
-
-      iex> QuackLake.Config.Extension.parse(:httpfs)
-      %QuackLake.Config.Extension{name: :httpfs, source: nil, install: true, load: true}
-
-      iex> QuackLake.Config.Extension.parse({:spatial, source: :core})
-      %QuackLake.Config.Extension{name: :spatial, source: :core, install: true, load: true}
-
-      iex> QuackLake.Config.Extension.parse({:ducklake, source: :core, load: false})
-      %QuackLake.Config.Extension{name: :ducklake, source: :core, install: true, load: false}
-
+  Parses an extension specification into a `%QuackLake.Config.Extension{}` struct.
   """
-  @spec parse(atom() | {atom(), keyword()}) :: t()
-  def parse(name) when is_atom(name) do
-    %__MODULE__{name: name, source: nil, install: true, load: true}
+  @spec parse(t() | atom() | String.t() | {atom() | String.t(), keyword()}) :: t()
+  def parse(%__MODULE__{} = ext), do: ext
+
+  def parse(name) when is_atom(name) or is_binary(name) do
+    %__MODULE__{name: name}
   end
 
-  def parse({name, opts}) when is_atom(name) and is_list(opts) do
+  def parse({name, opts}) when (is_atom(name) or is_binary(name)) and is_list(opts) do
     %__MODULE__{
       name: name,
-      source: opts[:source],
+      source: Keyword.get(opts, :source),
       install: Keyword.get(opts, :install, true),
       load: Keyword.get(opts, :load, true)
     }
   end
 
   @doc """
-  Generates the INSTALL SQL statement for this extension.
-
-  ## Examples
-
-      iex> ext = QuackLake.Config.Extension.parse(:httpfs)
-      iex> QuackLake.Config.Extension.install_sql(ext)
-      "INSTALL httpfs"
-
-      iex> ext = QuackLake.Config.Extension.parse({:spatial, source: :core})
-      iex> QuackLake.Config.Extension.install_sql(ext)
-      "INSTALL spatial FROM core"
-
-      iex> ext = QuackLake.Config.Extension.parse({:my_ext, source: "https://example.com"})
-      iex> QuackLake.Config.Extension.install_sql(ext)
-      "INSTALL my_ext FROM 'https://example.com'"
-
+  Parses a list of extension specifications.
   """
-  @spec install_sql(t()) :: String.t()
-  def install_sql(%__MODULE__{name: name, source: nil}) do
-    "INSTALL #{name}"
-  end
-
-  def install_sql(%__MODULE__{name: name, source: :core}) do
-    "INSTALL #{name} FROM core"
-  end
-
-  def install_sql(%__MODULE__{name: name, source: :community}) do
-    "INSTALL #{name} FROM community"
-  end
-
-  def install_sql(%__MODULE__{name: name, source: url}) when is_binary(url) do
-    "INSTALL #{name} FROM '#{escape_string(url)}'"
-  end
-
-  @doc """
-  Generates the LOAD SQL statement for this extension.
-
-  ## Examples
-
-      iex> ext = QuackLake.Config.Extension.parse(:httpfs)
-      iex> QuackLake.Config.Extension.load_sql(ext)
-      "LOAD httpfs"
-
-  """
-  @spec load_sql(t()) :: String.t()
-  def load_sql(%__MODULE__{name: name}) do
-    "LOAD #{name}"
-  end
-
-  @doc """
-  Parses a list of extension configurations.
-
-  ## Examples
-
-      iex> QuackLake.Config.Extension.parse_all([:httpfs, {:spatial, source: :core}])
-      [
-        %QuackLake.Config.Extension{name: :httpfs, source: nil, install: true, load: true},
-        %QuackLake.Config.Extension{name: :spatial, source: :core, install: true, load: true}
-      ]
-
-  """
-  @spec parse_all([atom() | {atom(), keyword()}]) :: [t()]
+  @spec parse_all([t() | atom() | String.t() | {atom() | String.t(), keyword()}]) :: [t()]
   def parse_all(extensions) when is_list(extensions) do
     Enum.map(extensions, &parse/1)
   end
 
-  defp escape_string(str) do
-    String.replace(str, "'", "''")
+  @doc """
+  Generates the SQL statement to install this extension.
+  """
+  @spec install_sql(t()) :: String.t()
+  def install_sql(%__MODULE__{name: name, source: source}) do
+    Extension.install_sql(name, source: source)
   end
+
+  @doc """
+  Generates the SQL statement to load this extension.
+  """
+  @spec load_sql(t()) :: String.t()
+  def load_sql(%__MODULE__{name: name}) do
+    Extension.load_sql(name)
+  end
+
+  @doc """
+  Applies this extension configuration to an open DuckDB connection.
+  """
+  @spec apply(Duckdbex.connection(), t()) :: :ok | {:error, QuackLake.Error.t()}
+  def apply(conn, %__MODULE__{name: name, source: source, install: true, load: true}) do
+    Extension.ensure(conn, name, source: source)
+  end
+
+  def apply(conn, %__MODULE__{name: name, source: source, install: true, load: false}) do
+    Extension.install(conn, name, source: source)
+  end
+
+  def apply(conn, %__MODULE__{name: name, install: false, load: true}) do
+    Extension.load(conn, name)
+  end
+
+  def apply(_conn, %__MODULE__{install: false, load: false}), do: :ok
 end

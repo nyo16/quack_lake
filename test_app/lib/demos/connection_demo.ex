@@ -72,11 +72,12 @@ defmodule TestApp.Demos.ConnectionDemo do
 
     IO.puts("  Opened with auto_install_extensions: false, auto_load_extensions: false")
 
-    # With explicit database path (Ecto compatibility)
-    {:ok, conn} = QuackLake.open(database: ":memory:")
-    IO.puts("  Opened with database: ':memory:' (Ecto-style)")
+    # With explicit in-memory path
+    {:ok, conn} = QuackLake.open(path: ":memory:")
+    IO.puts("  Opened with path: ':memory:'")
 
     {:ok, rows} = QuackLake.query(conn, "SELECT version() AS version")
     IO.puts("  DuckDB version: #{hd(rows)["version"]}")
+    :ok = QuackLake.close(conn)
   end
 end

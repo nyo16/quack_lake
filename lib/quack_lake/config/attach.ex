@@ -1,131 +1,136 @@
 defmodule QuackLake.Config.Attach do
   @moduledoc """
-  Attach configuration parser for DuckDB database attachments.
+  Declarative database/lake attachment specification for `QuackLake.Config`.
 
-  Attachments allow connecting to external databases or files.
-
-  ## Configuration Format
-
-      attach: [
-        {"path/to/database.duckdb", as: :analytics},
-        {"s3://bucket/data.parquet", as: :remote_data, read_only: true},
-        {"postgres://host/db", as: :pg, type: :postgres}
-      ]
-
-  ## Options
-
-    * `:as` - Alias name for the attached database (required)
-    * `:type` - Database type (`:duckdb`, `:postgres`, `:sqlite`, `:ducklake`)
-    * `:read_only` - Whether to attach in read-only mode
-    * `:data_path` - Data path for DuckLake attachments
-
+  Supports DuckLake catalogs (delegating to `QuackLake.Lake.attach_sql/3`),
+  as well as DuckDB, PostgreSQL, SQLite, and MySQL attachments.
   """
 
-  @type attach_type :: :duckdb | :postgres | :sqlite | :ducklake | nil
+  alias QuackLake.{Error, Lake, SQL}
 
-  defstruct [:path, :alias, :type, :read_only, :data_path, :options]
+  @type db_type :: :duckdb | :ducklake | :postgres | :sqlite | :mysql | nil
+
+  defstruct [
+    :path,
+    :alias,
+    type: nil,
+    read_only: false,
+    options: []
+  ]
 
   @type t :: %__MODULE__{
-          path: String.t(),
-          alias: atom(),
-          type: attach_type(),
-          read_only: boolean() | nil,
-          data_path: String.t() | nil,
+          path: Lake.catalog_spec(),
+          alias: atom() | String.t(),
+          type: db_type(),
+          read_only: boolean(),
           options: keyword()
         }
 
   @doc """
-  Parses an attach configuration into an Attach struct.
-
-  ## Examples
-
-      iex> QuackLake.Config.Attach.parse({"data.duckdb", as: :analytics})
-      %QuackLake.Config.Attach{path: "data.duckdb", alias: :analytics, type: nil, read_only: nil, data_path: nil, options: [as: :analytics]}
-
-      iex> QuackLake.Config.Attach.parse({"lake.ducklake", as: :lake, type: :ducklake, data_path: "s3://bucket/data"})
-      %QuackLake.Config.Attach{path: "lake.ducklake", alias: :lake, type: :ducklake, read_only: nil, data_path: "s3://bucket/data", options: [as: :lake, type: :ducklake, data_path: "s3://bucket/data"]}
-
+  Parses an attach specification `{path, opts}` into a `%QuackLake.Config.Attach{}` struct.
   """
-  @spec parse({String.t(), keyword()}) :: t()
-  def parse({path, opts}) when is_binary(path) and is_list(opts) do
+  @spec parse(t() | {Lake.catalog_spec(), keyword()}) :: t()
+  def parse(%__MODULE__{} = attach), do: attach
+
+  def parse({path, opts}) when is_list(opts) do
+    alias_name = Keyword.fetch!(opts, :as)
+    type = Keyword.get(opts, :type) || infer_type(path)
+    read_only = Keyword.get(opts, :read_only, false)
+
+    extra_opts = Keyword.drop(opts, [:as, :type, :read_only])
+
     %__MODULE__{
       path: path,
-      alias: Keyword.fetch!(opts, :as),
-      type: opts[:type],
-      read_only: opts[:read_only],
-      data_path: opts[:data_path],
-      options: opts
+      alias: alias_name,
+      type: type,
+      read_only: read_only,
+      options: extra_opts
     }
   end
 
   @doc """
-  Generates the ATTACH SQL statement for this configuration.
-
-  ## Examples
-
-      iex> attach = QuackLake.Config.Attach.parse({"data.duckdb", as: :analytics})
-      iex> QuackLake.Config.Attach.attach_sql(attach)
-      "ATTACH 'data.duckdb' AS analytics"
-
-      iex> attach = QuackLake.Config.Attach.parse({"data.duckdb", as: :analytics, read_only: true})
-      iex> QuackLake.Config.Attach.attach_sql(attach)
-      "ATTACH 'data.duckdb' AS analytics (READ_ONLY)"
-
-      iex> attach = QuackLake.Config.Attach.parse({"lake.ducklake", as: :lake, type: :ducklake, data_path: "s3://bucket/data"})
-      iex> QuackLake.Config.Attach.attach_sql(attach)
-      "ATTACH 'lake.ducklake' AS lake (TYPE DUCKLAKE, DATA_PATH 's3://bucket/data')"
-
+  Parses a list of attach specifications.
   """
-  @spec attach_sql(t()) :: String.t()
-  def attach_sql(%__MODULE__{} = attach) do
-    base = "ATTACH '#{escape_string(attach.path)}' AS #{attach.alias}"
-    options = build_options(attach)
-
-    case options do
-      [] -> base
-      opts -> "#{base} (#{Enum.join(opts, ", ")})"
-    end
-  end
-
-  @doc """
-  Parses a list of attach configurations.
-
-  ## Examples
-
-      iex> configs = [{"data.duckdb", as: :analytics}, {"other.duckdb", as: :other}]
-      iex> QuackLake.Config.Attach.parse_all(configs)
-      [
-        %QuackLake.Config.Attach{path: "data.duckdb", alias: :analytics, type: nil, read_only: nil, data_path: nil, options: [as: :analytics]},
-        %QuackLake.Config.Attach{path: "other.duckdb", alias: :other, type: nil, read_only: nil, data_path: nil, options: [as: :other]}
-      ]
-
-  """
-  @spec parse_all([{String.t(), keyword()}]) :: [t()]
+  @spec parse_all([t() | {Lake.catalog_spec(), keyword()}]) :: [t()]
   def parse_all(attachments) when is_list(attachments) do
     Enum.map(attachments, &parse/1)
   end
 
-  defp build_options(%__MODULE__{} = attach) do
-    []
-    |> maybe_add_type(attach.type)
-    |> maybe_add_read_only(attach.read_only)
-    |> maybe_add_data_path(attach.data_path)
+  @doc """
+  Generates the `ATTACH` SQL statement.
+  """
+  @spec attach_sql(t()) :: String.t()
+  def attach_sql(%__MODULE__{type: :ducklake, path: path, alias: alias_name} = attach) do
+    opts =
+      attach.options
+      |> then(fn o -> if attach.read_only, do: Keyword.put(o, :read_only, true), else: o end)
+
+    Lake.attach_sql(alias_name, path, opts)
+  end
+
+  def attach_sql(%__MODULE__{path: path, alias: alias_name, type: type, read_only: read_only}) do
+    opts =
+      []
+      |> maybe_add_type(type)
+      |> maybe_add_read_only(read_only)
+
+    base = "ATTACH #{SQL.quote_string(path)} AS #{SQL.quote_ident(alias_name)}"
+
+    case opts do
+      [] -> base
+      list -> "#{base} (#{Enum.join(list, ", ")})"
+    end
+  end
+
+  @doc """
+  Generates the `DETACH` SQL statement.
+  """
+  @spec detach_sql(t()) :: String.t()
+  def detach_sql(%__MODULE__{alias: alias_name}) do
+    "DETACH #{SQL.quote_ident(alias_name)}"
+  end
+
+  @doc """
+  Executes the attachment on an open DuckDB connection.
+  """
+  @spec apply(Duckdbex.connection(), t()) :: :ok | {:error, Error.t()}
+  def apply(conn, %__MODULE__{} = attach) do
+    sql = attach_sql(attach)
+
+    case Duckdbex.query(conn, sql) do
+      {:ok, ref} ->
+        Duckdbex.release(ref)
+        :ok
+
+      {:error, reason} ->
+        {:error, Error.wrap(reason, sql: sql)}
+    end
+  end
+
+  defp infer_type("ducklake:" <> _), do: :ducklake
+  defp infer_type({:local, _}), do: :ducklake
+  defp infer_type({:sqlite, _}), do: :ducklake
+  defp infer_type({:postgres, _}), do: :ducklake
+  defp infer_type({:mysql, _}), do: :ducklake
+  defp infer_type("postgres:" <> _), do: :postgres
+  defp infer_type("postgresql://" <> _), do: :postgres
+  defp infer_type("sqlite:" <> _), do: :sqlite
+  defp infer_type("mysql:" <> _), do: :mysql
+
+  defp infer_type(path) when is_binary(path) do
+    cond do
+      String.ends_with?(path, ".ducklake") -> :ducklake
+      String.ends_with?(path, ".sqlite") or String.ends_with?(path, ".db") -> :sqlite
+      true -> nil
+    end
   end
 
   defp maybe_add_type(opts, nil), do: opts
   defp maybe_add_type(opts, :duckdb), do: opts
   defp maybe_add_type(opts, :postgres), do: opts ++ ["TYPE POSTGRES"]
   defp maybe_add_type(opts, :sqlite), do: opts ++ ["TYPE SQLITE"]
-  defp maybe_add_type(opts, :ducklake), do: opts ++ ["TYPE DUCKLAKE"]
+  defp maybe_add_type(opts, :mysql), do: opts ++ ["TYPE MYSQL"]
 
-  defp maybe_add_read_only(opts, nil), do: opts
-  defp maybe_add_read_only(opts, false), do: opts
   defp maybe_add_read_only(opts, true), do: opts ++ ["READ_ONLY"]
-
-  defp maybe_add_data_path(opts, nil), do: opts
-  defp maybe_add_data_path(opts, path), do: opts ++ ["DATA_PATH '#{escape_string(path)}'"]
-
-  defp escape_string(str) do
-    String.replace(str, "'", "''")
-  end
+  defp maybe_add_read_only(opts, false), do: opts
 end
