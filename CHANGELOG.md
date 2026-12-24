@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-24
+
+### Fixed
+
+- **`QuackLake.Extension.loaded?/2` alias handling**: Match both `extension_name` and DuckDB's `aliases` column (`list_contains(aliases, $1)`, case-insensitive) so aliased extension names such as `:sqlite` (`sqlite_scanner`), `:postgres` (`postgres_scanner`), `:mysql` (`mysql_scanner`), and `:s3` (`httpfs`) accurately report `true` once loaded.
+- **`QuackLake.Extension.list/1`**: Include the `aliases` column from `duckdb_extensions()`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Breaking Changes

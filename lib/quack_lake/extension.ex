@@ -128,20 +128,22 @@ defmodule QuackLake.Extension do
   def list(conn) do
     Query.all(
       conn,
-      "SELECT extension_name, loaded, installed, install_mode, extension_version, description FROM duckdb_extensions() ORDER BY extension_name"
+      "SELECT extension_name, loaded, installed, install_mode, extension_version, aliases, description FROM duckdb_extensions() ORDER BY extension_name"
     )
   end
 
   @doc """
-  Returns `true` if the extension is currently loaded on the connection.
+  Returns `true` if the extension (or any of its DuckDB aliases, such as
+  `:sqlite` → `sqlite_scanner`, `:postgres` → `postgres_scanner`, or `:s3` → `httpfs`)
+  is currently loaded on the connection.
   """
   @spec loaded?(Duckdbex.connection(), String.t() | atom()) :: boolean()
   def loaded?(conn, name) do
-    ext_name = if is_atom(name), do: Atom.to_string(name), else: name
+    ext_name = name |> to_string() |> String.downcase()
 
     case Query.one(
            conn,
-           "SELECT loaded FROM duckdb_extensions() WHERE extension_name = $1",
+           "SELECT loaded FROM duckdb_extensions() WHERE extension_name = $1 OR list_contains(aliases, $1)",
            [ext_name]
          ) do
       {:ok, %{"loaded" => true}} -> true

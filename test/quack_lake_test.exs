@@ -88,17 +88,54 @@ defmodule QuackLakeTest do
       end
     end
 
-    test "Extension.list/1 and loaded?/2 report statically linked extensions" do
+    test "Extension.list/1 and loaded?/2 report statically linked and aliased extensions" do
       {:ok, conn} = QuackLake.open()
 
       try do
         assert Extension.loaded?(conn, "ducklake")
         assert Extension.loaded?(conn, "parquet")
         assert Extension.loaded?(conn, "json")
-        assert {:ok, exts} = Extension.list(conn)
+
+        :ok = Extension.ensure(conn, :httpfs)
+        assert Extension.loaded?(conn, :httpfs)
+        assert Extension.loaded?(conn, :s3)
+        assert Extension.loaded?(conn, "HTTPS")
+
+        {:ok, exts} = Extension.list(conn)
         assert is_list(exts) and exts != []
+        assert Map.has_key?(hd(exts), "aliases")
       after
         QuackLake.close(conn)
+      end
+    end
+
+    test "SQLite-backed DuckLake auto-loads sqlite alias and supports live with_snapshot" do
+      {dir, _} = tmp_lake_path("sqlite_lake")
+      sqlite_path = Path.join(dir, "catalog.sqlite")
+      data_dir = Path.join(dir, "data")
+      File.mkdir_p!(data_dir)
+
+      try do
+        {:ok, conn} =
+          QuackLake.open(catalog: {:sqlite, sqlite_path}, lake_name: "sq", data_path: data_dir)
+
+        assert Extension.loaded?(conn, :sqlite)
+        assert Extension.loaded?(conn, :sqlite3)
+        assert Extension.loaded?(conn, :sqlite_scanner)
+
+        :ok = QuackLake.execute(conn, "CREATE TABLE items (id INT, name VARCHAR)")
+        :ok = QuackLake.execute(conn, "INSERT INTO items VALUES (1, 'v1')")
+        {:ok, snap1} = Snapshot.current(conn, "sq")
+        :ok = QuackLake.execute(conn, "INSERT INTO items VALUES (2, 'v2')")
+
+        assert {:ok, [%{"c" => 1}]} =
+                 Snapshot.with_snapshot(conn, "sq", [version: snap1], fn snap_alias ->
+                   QuackLake.query(conn, "SELECT count(*) AS c FROM #{snap_alias}.items")
+                 end)
+
+        :ok = QuackLake.close(conn)
+      after
+        File.rm_rf!(dir)
       end
     end
   end
