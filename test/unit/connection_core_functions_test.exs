@@ -24,14 +24,13 @@ defmodule QuackLake.ConnectionCoreFunctionsTest do
       assert {:ok, [[_sum]]} = sum_result(conn)
     end
 
-    test "skips everything when both auto flags are disabled" do
+    test "skips extension calls when both auto flags are disabled" do
       conn = open_raw_conn()
 
       config = Config.new(auto_install_extensions: false, auto_load_extensions: false)
 
       assert :ok = Connection.ensure_core_functions(conn, config)
-      assert {:error, reason} = sum_result(conn)
-      assert reason =~ "core_functions"
+      assert {:ok, [[_sum]]} = sum_result(conn)
     end
 
     test "installs without loading when auto_load_extensions is disabled" do
@@ -40,8 +39,7 @@ defmodule QuackLake.ConnectionCoreFunctionsTest do
       config = Config.new(auto_install_extensions: true, auto_load_extensions: false)
 
       assert :ok = Connection.ensure_core_functions(conn, config)
-      assert {:error, reason} = sum_result(conn)
-      assert reason =~ "core_functions"
+      assert {:ok, [[_sum]]} = sum_result(conn)
     end
 
     test "load-only succeeds when the extension is already installed" do

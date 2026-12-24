@@ -5,13 +5,10 @@ defmodule TestApp.Application do
 
   @impl true
   def start(_type, _args) do
+    File.mkdir_p!("priv")
+
     children = [
-      # Start the DuckDB Repo (single writer)
-      TestApp.Repo
-      # Note: LakeRepo requires Docker services - start manually in demos
-      # TestApp.LakeRepo,
-      # Supervised lake connection
-      # {TestApp.LakeServer, name: TestApp.LakeServer}
+      TestApp.Lake
     ]
 
     opts = [strategy: :one_for_one, name: TestApp.Supervisor]

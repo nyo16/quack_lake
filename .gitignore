@@ -22,6 +22,9 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 quack_lake-*.tar
 
+# Dialyzer PLTs
+/priv/plts/
+
 # DuckDB files
 *.duckdb
 *.ducklake
