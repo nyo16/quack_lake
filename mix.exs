@@ -17,7 +17,22 @@ defmodule QuackLake.MixProject do
       description: "Elixir library for easy DuckLake setup, pooling, access, and management",
       package: package(),
       docs: docs(),
-      source_url: @source_url
+      source_url: @source_url,
+      # Coverage ratchet: set ~2pp below measured coverage (66.12% with
+      # test/support helpers excluded) so CI catches regressions. Raise as
+      # coverage improves; never lower.
+      test_coverage: [
+        summary: [threshold: 64],
+        ignore_modules: [
+          QuackLake.DataCase,
+          QuackLake.Test.DockerHelper,
+          QuackLake.Test.MinioHelper
+        ]
+      ],
+      dialyzer: [
+        plt_file: {:no_warn, "priv/plts/dialyzer.plt"},
+        plt_add_apps: [:mix, :ex_unit]
+      ]
     ]
   end
 
@@ -43,7 +58,10 @@ defmodule QuackLake.MixProject do
       {:db_connection, "~> 2.10"},
       {:decimal, "~> 2.0 or ~> 3.0"},
       {:telemetry, "~> 1.0"},
-      {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
   end
 

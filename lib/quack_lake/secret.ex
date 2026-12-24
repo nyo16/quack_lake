@@ -322,20 +322,8 @@ defmodule QuackLake.Secret do
 
         opts
         |> Keyword.put(:endpoint, clean_endpoint)
-        |> then(fn o ->
-          if http? and not Keyword.has_key?(o, :use_ssl) do
-            Keyword.put(o, :use_ssl, false)
-          else
-            o
-          end
-        end)
-        |> then(fn o ->
-          if not Keyword.has_key?(o, :url_style) do
-            Keyword.put(o, :url_style, "path")
-          else
-            o
-          end
-        end)
+        |> then(fn o -> if http?, do: Keyword.put_new(o, :use_ssl, false), else: o end)
+        |> Keyword.put_new(:url_style, "path")
 
       _ ->
         opts

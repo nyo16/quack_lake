@@ -80,6 +80,18 @@ defmodule QuackLake.Error do
   def conflict?({:error, %__MODULE__{type: :conflict}}), do: true
   def conflict?(_), do: false
 
+  @classification_rules [
+    {:conflict, ["conflict", "failed to commit", "transactioncontext error"]},
+    {:extension, ["extension"]},
+    {:not_found, ["catalog error", "does not exist", "could not find"]},
+    {:syntax, ["parser error", "syntax error"]},
+    {:constraint, ["constraint error", "not null constraint"]},
+    {:io, ["io error", "could not set lock", "http error"]},
+    {:transaction, ["transaction"]},
+    {:invalid_argument, ["invalid input", "binder error", "conversion error", "invalid type"]},
+    {:not_found, ["not found"]}
+  ]
+
   @doc """
   Classifies a DuckDB/DuckLake error reason into a structured `t:error_type/0`.
   """
@@ -87,48 +99,9 @@ defmodule QuackLake.Error do
   def classify(reason) when is_binary(reason) do
     downcased = String.downcase(reason)
 
-    cond do
-      String.contains?(downcased, "conflict") or
-        String.contains?(downcased, "failed to commit") or
-          String.contains?(downcased, "transactioncontext error") ->
-        :conflict
-
-      String.contains?(downcased, "extension") ->
-        :extension
-
-      String.contains?(downcased, "catalog error") or
-        String.contains?(downcased, "does not exist") or
-          String.contains?(downcased, "could not find") ->
-        :not_found
-
-      String.contains?(downcased, "parser error") or
-          String.contains?(downcased, "syntax error") ->
-        :syntax
-
-      String.contains?(downcased, "constraint error") or
-          String.contains?(downcased, "not null constraint") ->
-        :constraint
-
-      String.contains?(downcased, "io error") or
-        String.contains?(downcased, "could not set lock") or
-          String.contains?(downcased, "http error") ->
-        :io
-
-      String.contains?(downcased, "transaction") ->
-        :transaction
-
-      String.contains?(downcased, "invalid input") or
-        String.contains?(downcased, "binder error") or
-        String.contains?(downcased, "conversion error") or
-          String.contains?(downcased, "invalid type") ->
-        :invalid_argument
-
-      String.contains?(downcased, "not found") ->
-        :not_found
-
-      true ->
-        :unknown
-    end
+    Enum.find_value(@classification_rules, :unknown, fn {type, patterns} ->
+      if Enum.any?(patterns, &String.contains?(downcased, &1)), do: type
+    end)
   end
 
   def classify({:extension_install, _, _}), do: :extension
